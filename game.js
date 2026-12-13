@@ -211,11 +211,18 @@ function findSafeSpawn(player) {
   return { q: bestCell.q, r: bestCell.r };
 }
 
+function getPlayerDifficulty(player) {
+  let playerTiles = 0;
+  hexMap.forEach(c => { if (c.owner === player.id) playerTiles++; });
+  const pct = (playerTiles / hexMap.size) * 100;
+  return Math.min(2.6, Math.max(0.85, 0.85 + (pct / 18)));
+}
+
 function startGame() {
   initGrid();
   players = [];
   difficulty = 1.0;
-  weakAllianceCooldown = gameMode === 'weak_alliance' ? 60 : 0;
+  weakAllianceCooldown = 0;
   weakAllianceDuration = 0;
   weakAllies = [];
   teamScores = { 0: 0, 1: 0 };
@@ -262,6 +269,7 @@ function startGame() {
       alive: true,
       respawnTimer: 0,
       bounceGraceTimer: 0,
+      individualDiff: 0.85,
       trailHexes: [],
       trailPoints: [],
       lastHexKey: hexKey(cfg.q, cfg.r),
@@ -270,13 +278,18 @@ function startGame() {
       botMaxTrail: 7 + Math.floor(Math.random() * 7)
     };
     claimInitialArea(p, cfg.q, cfg.r, gameMode === 'ctf' ? 3 : 2);
+    p.individualDiff = getPlayerDifficulty(p);
     players.push(p);
   });
 
   if (gameMode === 'ctf') {
     claimInitialArea(players[0], -18, 9, 3);
     claimInitialArea(players[3], 18, -9, 3);
+    players[0].individualDiff = getPlayerDifficulty(players[0]);
+    players[3].individualDiff = getPlayerDifficulty(players[3]);
   }
+
+  difficulty = players[0].individualDiff;
 
   document.getElementById('startScreen').classList.add('hidden');
   document.getElementById('endScreen').classList.add('hidden');
@@ -319,6 +332,12 @@ function eliminatePlayer(victim, killer = null) {
     }
   });
 
+  if (gameMode === 'weak_alliance' && weakAllies.includes(victim.id)) {
+    weakAllies = [];
+    weakAllianceDuration = 0;
+    weakAllianceCooldown = 300;
+  }
+
   const hasKiller = killer && killer.id !== victim.id;
 
   victim.trailHexes = [];
@@ -348,6 +367,8 @@ function eliminatePlayer(victim, killer = null) {
     }
   }
 
+  // Quien pierde reinicia su factor de velocidad al mínimo (0.85), mientras los demás mantienen el suyo
+  victim.individualDiff = 0.85;
   victim.alive = false;
   victim.respawnTimer = 4.0;
 }
@@ -436,28 +457,25 @@ function findNearestEnemyTrailPos(player) {
   return bestPos;
 }
 
-function updateWeakAlliance(dt) {
-  if (weakAllies.length === 2) {
+function updateWeakAlliance(dt, alivePlayers) {
+  if (weakAllies.length > 0) {
     weakAllianceDuration -= dt;
-    if (weakAllianceDuration <= 0) {
+    if (weakAllianceDuration <= 0 || !players[weakAllies[0]].alive || !players[weakAllies[1]].alive) {
       weakAllies = [];
-      weakAllianceCooldown = 0;
+      weakAllianceCooldown = 300;
     }
-  }
-
-  if (weakAllies.length === 0) {
+  } else {
     if (weakAllianceCooldown > 0) {
       weakAllianceCooldown = Math.max(0, weakAllianceCooldown - dt);
-    } else if (players.length >= 2) {
-      const ranked = players.map(p => {
+    } else if (alivePlayers.length >= 3) {
+      const ranked = alivePlayers.map(p => {
         let count = 0;
         hexMap.forEach(c => { if (c.owner === p.id) count++; });
         return { id: p.id, count };
       }).sort((a, b) => a.count - b.count);
 
       weakAllies = [ranked[0].id, ranked[1].id];
-      weakAllianceDuration = 300;
-      showBanner(`🤝 ¡Nueva Alianza Débil (5 min): ${players[weakAllies[0]].name} + ${players[weakAllies[1]].name}!`, '#06d6a0');
+      weakAllianceDuration = 60;
     }
   }
 }
@@ -532,16 +550,16 @@ function update(dt) {
   const totalTiles = hexMap.size;
   const humanPct = (humanTiles / totalTiles) * 100;
 
-  difficulty = Math.min(2.6, Math.max(0.85, 0.85 + (humanPct / 18)));
   const alivePlayers = players.filter(p => p.alive);
 
   if (gameMode === 'weak_alliance') {
-    updateWeakAlliance(dt);
+    updateWeakAlliance(dt, alivePlayers);
   }
 
   const baseSpeed = 84;
   players.forEach(p => {
     if (!p.alive) {
+      p.individualDiff = 0.85;
       if (p.respawnTimer > 0) {
         p.respawnTimer -= dt;
         if (p.respawnTimer <= 0) {
@@ -556,9 +574,17 @@ function update(dt) {
           p.trailPoints = [];
           p.lastHexKey = hexKey(spawnHex.q, spawnHex.r);
           claimInitialArea(p, spawnHex.q, spawnHex.r, 2);
+          // Al reaparecer calcula su velocidad según su pequeño territorio inicial (lento)
+          p.individualDiff = getPlayerDifficulty(p);
         }
       }
       return;
+    }
+
+    // Cada jugador calcula su propia velocidad automática según SU propio porcentaje de territorio
+    p.individualDiff = getPlayerDifficulty(p);
+    if (p.id === 0) {
+      difficulty = p.individualDiff;
     }
 
     if (p.bounceGraceTimer > 0) {
@@ -567,7 +593,10 @@ function update(dt) {
 
     const isCarryingFlag = gameMode === 'ctf' && flags.some(f => f.carrierId === p.id);
     const speedMultiplier = isCarryingFlag ? 0.88 : 1.0;
-    const speed = baseSpeed * difficulty * speedMultiplier;
+    const speed = (p.isBot
+      ? baseSpeed * (0.95 * p.individualDiff)
+      : baseSpeed * (0.95 + (p.individualDiff - 0.85) * 0.65)
+    ) * speedMultiplier;
 
     if (!p.isBot) {
       const targetAngle = Math.atan2(mouse.y - height / 2, mouse.x - width / 2);
@@ -659,6 +688,7 @@ function update(dt) {
     if (!hexMap.has(hexKey(hCheck.q, hCheck.r))) {
       p.x = prevX;
       p.y = prevY;
+
       p.bounceGraceTimer = 0.65;
 
       const tryX = prevX + stepX;
@@ -836,8 +866,9 @@ function endGame(won, pct) {
 
 function updateHUD(humanPct, aliveCount) {
   document.getElementById('hudTerritory').innerText = `Territorio: ${humanPct.toFixed(1)}% / ${WIN_TERRITORY_PCT}%`;
-  let speedLabel = difficulty < 1.15 ? 'Muy lento' : (difficulty < 1.6 ? 'Moderado' : 'Intenso');
-  document.getElementById('hudDiff').innerText = `Dificultad dinámica: ${difficulty.toFixed(2)}x (${speedLabel})`;
+  const humanDiff = players[0] ? players[0].individualDiff : difficulty;
+  let speedLabel = humanDiff < 1.15 ? 'Muy lento' : (humanDiff < 1.6 ? 'Moderado' : 'Intenso');
+  document.getElementById('hudDiff').innerText = `Tu velocidad: ${humanDiff.toFixed(2)}x (${speedLabel})`;
   document.getElementById('hudAlive').innerText = `Jugadores vivos: ${aliveCount}`;
 
   const modeBadge = document.getElementById('hudModeInfo');
@@ -846,10 +877,10 @@ function updateHUD(humanPct, aliveCount) {
       const n1 = players[weakAllies[0]].name;
       const n2 = players[weakAllies[1]].name;
       modeBadge.style.color = '#06d6a0';
-      modeBadge.innerText = `🤝 Alianza Débil activa (${formatTime(Math.ceil(weakAllianceDuration))}): ${n1} + ${n2}`;
+      modeBadge.innerText = `🤝 Alianza Débil activa (${Math.ceil(weakAllianceDuration)}s): ${n1} + ${n2}`;
     } else if (weakAllianceCooldown > 0) {
       modeBadge.style.color = '#ffd166';
-      modeBadge.innerText = `⏳ Primera Alianza Débil en: ${formatTime(Math.ceil(weakAllianceCooldown))}`;
+      modeBadge.innerText = `⏳ Próxima Alianza Débil en: ${formatTime(weakAllianceCooldown)}`;
     } else {
       modeBadge.style.color = '#00f2fe';
       modeBadge.innerText = `🤝 Alianza Débil lista para activarse`;
@@ -868,7 +899,7 @@ function updateHUD(humanPct, aliveCount) {
   }).sort((a, b) => b.pct - a.pct);
 
   const lb = document.getElementById('lbList');
-  lb.innerHTML = counts.map(p => `<div class="lb-row" style="color:${p.alive ? p.color : '#64748b'}; text-decoration:${p.alive ? 'none' : 'line-through'}"> <span>${p.hasFlag ? '🚩 ' : ''}${p.isWeakAlly ? '🤝 ' : ''}${p.name}</span> <span>${p.pct.toFixed(1)}%</span> </div>`).join('');
+  lb.innerHTML = counts.map(p => `<div class="lb-row" style="color:${p.alive ? p.color : '#64748b'}; text-decoration:${p.alive ? 'none' : 'line-through'}"> <span>${p.hasFlag ? '🚩 ' : ''}${p.isWeakAlly ? '🤝 ' : ''}${p.name}</span> <span>${p.pct.toFixed(1)}% (${p.individualDiff.toFixed(2)}x)</span> </div>`).join('');
 }
 
 function drawHex(x, y, radius, fill, stroke) {
