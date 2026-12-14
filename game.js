@@ -222,7 +222,7 @@ function startGame() {
   initGrid();
   players = [];
   difficulty = 1.0;
-  weakAllianceCooldown = 0;
+  weakAllianceCooldown = 60;
   weakAllianceDuration = 0;
   weakAllies = [];
   teamScores = { 0: 0, 1: 0 };
